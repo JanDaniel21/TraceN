@@ -1,6 +1,7 @@
 """Build the dashboard and connect its buttons to the network/report modules."""
 
 import ipaddress
+import copy
 import queue
 import smtplib
 import socket
@@ -254,6 +255,10 @@ class TraceNApp(ctk.CTk):
         self.report_path = ctk.CTkEntry(details, placeholder_text="Output folder (defaults to this project)", width=370)
         self.report_path.pack(side="left", padx=(0, 10))
         ctk.CTkButton(details, text="Export PDF report", command=self.export_pdf).pack(side="left")
+        self.email_report_button = ctk.CTkButton(
+            details, text="Email PDF report", command=self.email_pdf_report
+        )
+        self.email_report_button.pack(side="left", padx=(8, 0))
         self.report_status = ctk.CTkLabel(report, text="Reports include device metrics, recent events, and the latest port audit results.",
                                           text_color=MUTED, anchor="w")
         self.report_status.pack(fill="x", padx=18, pady=(0, 18))
@@ -263,10 +268,11 @@ class TraceNApp(ctk.CTk):
         form = ctk.CTkFrame(alerts, fg_color="transparent")
         form.pack(fill="x", padx=18, pady=(0, 10))
         self.smtp_entries: dict[str, ctk.CTkEntry] = {}
-        fields = (("host", "SMTP host", "smtp.example.com"), ("port", "Port", "587"),
-                  ("sender", "Sender address", "monitor@example.com"),
-                  ("recipient", "Recipient address", "admin@example.com"),
-                  ("username", "Username (optional)", ""), ("password", "Password (optional)", ""))
+        fields = (("host", "SMTP host", "smtp.gmail.com"), ("port", "Port", "587"),
+                  ("sender", "Sender address", "your Gmail address"),
+                  ("recipient", "Recipient address", "where test/alerts should go"),
+                  ("username", "Username (required for Gmail)", "Gmail address for SMTP login"),
+                  ("password", "App password / SMTP password", "Enter it in the app"))
         for index, (key, label, placeholder) in enumerate(fields):
             row, col = divmod(index, 3)
             field_box = ctk.CTkFrame(form, fg_color="transparent")
@@ -276,14 +282,16 @@ class TraceNApp(ctk.CTk):
             entry = ctk.CTkEntry(field_box, placeholder_text=placeholder,
                                  show="•" if key == "password" else "")
             entry.pack(fill="x")
-            if key == "port":
+            if key in {"host", "port"}:
                 entry.insert(0, placeholder)
             self.smtp_entries[key] = entry
         footer = ctk.CTkFrame(alerts, fg_color="transparent")
         footer.pack(fill="x", padx=18, pady=(0, 16))
         ctk.CTkButton(footer, text="Save email settings", command=self.save_smtp_settings).pack(side="left")
+        ctk.CTkButton(footer, text="Send test email", command=self.send_test_email).pack(side="left", padx=(8, 0))
         self.smtp_status = ctk.CTkLabel(footer, text="Email alerts are not configured.", text_color=MUTED)
-        self.smtp_status.pack(side="left", padx=12)
+        self.smtp_status.pack(side="left", fill="x", expand=True, padx=12)
+        self.smtp_status.configure(wraplength=850, justify="left", anchor="w")
         return page
 
     # Shared display helpers switch pages and keep the chart colors consistent.
@@ -327,6 +335,15 @@ class TraceNApp(ctk.CTk):
                     self._apply_audit(args[0], args[1], args[2], args[3])
                 elif action == "status":
                     self._log(args[0], args[1])
+                elif action == "email_test":
+                    success, message = args
+                    self.smtp_status.configure(text=message, text_color=GREEN if success else RED)
+                    self._log("Email test" if success else "Email error", message)
+                elif action == "email_report":
+                    success, message = args
+                    self.email_report_button.configure(state="normal", text="Email PDF report")
+                    self.report_status.configure(text=message, text_color=GREEN if success else RED)
+                    self._log("Report email" if success else "Report email error", message)
                 elif action == "busy":
                     args[0].configure(state=args[1], text=args[2])
         except queue.Empty:
@@ -466,7 +483,7 @@ class TraceNApp(ctk.CTk):
         self._update_charts()
 
     # Email alert settings are kept in memory; credentials are not written to files.
-    def save_smtp_settings(self) -> None:
+    def save_smtp_settings(self) -> bool:
         values = {key: entry.get().strip() for key, entry in self.smtp_entries.items()}
         try:
             port = int(values["port"])
@@ -476,11 +493,65 @@ class TraceNApp(ctk.CTk):
                 raise ValueError
         except ValueError:
             self.smtp_status.configure(text="Enter a valid host, port, sender, and recipient.", text_color=RED)
-            return
+            return False
+        if values["host"].lower() == "smtp.gmail.com":
+            if not values["username"] or not values["password"]:
+                self.smtp_status.configure(
+                    text="Gmail requires a username and App Password. Enter your Gmail address as the username.",
+                    text_color=RED,
+                )
+                return False
+            if values["username"].lower() != values["sender"].lower():
+                self.smtp_status.configure(
+                    text="For Gmail, use the same address for Username and Sender (unless Sender is a verified Gmail alias).",
+                    text_color=RED,
+                )
+                return False
         self.smtp_config = values
         self.smtp_config["port"] = str(port)
-        self.smtp_status.configure(text="Email alerts enabled for new threshold events.", text_color=GREEN)
+        self.smtp_status.configure(text="Settings saved for this session. Send a test email to verify them.", text_color=GREEN)
         self._log("Alerts", "SMTP alert settings saved in memory for this session.")
+        return True
+
+    def send_test_email(self) -> None:
+        """Validate the form and send a test message without blocking the GUI."""
+        if not self.save_smtp_settings():
+            return
+        self.smtp_status.configure(text="Sending test email…", text_color=MUTED)
+        threading.Thread(target=self._send_test_email_worker, daemon=True).start()
+
+    def _send_test_email_worker(self) -> None:
+        """Deliver a test email in the background and report its result to the UI."""
+        config = self.smtp_config
+        if not config:
+            self.events_queue.put(("email_test", (False, "Save valid email settings first.")))
+            return
+        message = EmailMessage()
+        message["Subject"] = f"{APP_NAME}: test email"
+        message["From"] = config["sender"]
+        message["To"] = config["recipient"]
+        message.set_content("This is a test message from TraceN. Email delivery is configured.")
+        try:
+            self._deliver_email(config, message)
+            self.events_queue.put(("email_test", (True, f"Test email sent to {config['recipient']}.")))
+        except Exception as exc:
+            self.events_queue.put(("email_test", (False, f"Test email failed: {exc}")))
+
+    @staticmethod
+    def _deliver_email(config: dict[str, str], message: EmailMessage) -> None:
+        """Connect securely to the configured SMTP server and send one message."""
+        port = int(config["port"])
+        if port == 465:
+            with smtplib.SMTP_SSL(config["host"], port, timeout=10) as server:
+                if config["username"]:
+                    server.login(config["username"], config["password"])
+                server.send_message(message)
+        else:
+            with smtplib.SMTP(config["host"], port, timeout=10) as server:
+                server.starttls()
+                if config["username"]:
+                    server.login(config["username"], config["password"])
+                server.send_message(message)
 
     def _send_alert_email(self, ip: str, hostname: str, reason: str) -> None:
         config = self.smtp_config
@@ -495,18 +566,7 @@ class TraceNApp(ctk.CTk):
             f"Reported by {socket.gethostname()} at {datetime.now():%Y-%m-%d %H:%M:%S}."
         )
         try:
-            port = int(config["port"])
-            if port == 465:
-                with smtplib.SMTP_SSL(config["host"], port, timeout=10) as server:
-                    if config["username"]:
-                        server.login(config["username"], config["password"])
-                    server.send_message(message)
-            else:
-                with smtplib.SMTP(config["host"], port, timeout=10) as server:
-                    server.starttls()
-                    if config["username"]:
-                        server.login(config["username"], config["password"])
-                    server.send_message(message)
+            self._deliver_email(config, message)
             self.events_queue.put(("status", ("Email", f"Sent a device alert for {hostname} ({ip}).")))
         except Exception as exc:
             self.events_queue.put(("status", ("Email error", f"Could not send alert email: {exc}")))
@@ -601,3 +661,56 @@ class TraceNApp(ctk.CTk):
         except Exception as exc:
             self.report_status.configure(text=f"Could not create report: {exc}", text_color=RED)
             self._log("Report error", str(exc))
+
+    def email_pdf_report(self) -> None:
+        """Create a PDF snapshot and email it to the configured recipient."""
+        if not self.save_smtp_settings():
+            return
+
+        folder_text = self.report_path.get().strip()
+        folder = Path(folder_text).expanduser() if folder_text else Path(__file__).resolve().parent
+        output = folder / f"tracen-{datetime.now():%Y%m%d-%H%M%S}.pdf"
+
+        # Copy the session data on the GUI thread so monitoring can continue
+        # while the report is built and sent in the background.
+        report_data = (
+            copy.deepcopy(self.devices),
+            list(self.events),
+            copy.deepcopy(self.audit_results_by_ip),
+            socket.gethostname(),
+        )
+        smtp_config = dict(self.smtp_config or {})
+        self.email_report_button.configure(state="disabled", text="Preparing report…")
+        self.report_status.configure(text="Creating PDF and sending email…", text_color=MUTED)
+        threading.Thread(
+            target=self._email_report_worker,
+            args=(output, report_data, smtp_config),
+            daemon=True,
+        ).start()
+
+    def _email_report_worker(self, output: Path, report_data: tuple, config: dict[str, str]) -> None:
+        """Build and send the PDF without blocking the window."""
+        try:
+            devices, events, audit_results, host = report_data
+            create_pdf_report(output, devices, events, audit_results, host)
+            message = EmailMessage()
+            message["Subject"] = f"{APP_NAME}: network report"
+            message["From"] = config["sender"]
+            message["To"] = config["recipient"]
+            message.set_content(
+                f"Attached is the TraceN network report generated on {datetime.now():%Y-%m-%d %H:%M:%S}.\n"
+                f"A local copy was saved to: {output}"
+            )
+            message.add_attachment(
+                output.read_bytes(),
+                maintype="application",
+                subtype="pdf",
+                filename=output.name,
+            )
+            self._deliver_email(config, message)
+            result = (True, f"PDF report emailed to {config['recipient']}. Local copy: {output}")
+        except Exception as exc:
+            result = (False, f"Could not email PDF report: {exc}")
+        self.events_queue.put(("email_report", result))
+
+
